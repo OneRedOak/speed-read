@@ -22,9 +22,13 @@ public final class KokoroRuntime: Sendable {
 /// Error mapping (feeds Auto-mode logic):
 ///   - not installed / daemon unreachable / protocol failure
 ///       → .network("kokoro: …")   (transport-level, content-free)
-///   - daemon replied {"status":"error"}
-///       → .http(status: 500, body: message)   (generation-level)
-/// Both are `isFallbackTrigger == true`, which is harmless here: Auto mode
+///   - daemon could not turn THIS text into audio (`no_audio`, or an
+///     exception raised during generation)
+///       → .generationFailed(reason:)   (content-level: the pipeline skips
+///         the fragment and keeps reading)
+///   - daemon rejected the request itself (bad token, invalid fields)
+///       → .http(status: 500, body: message)   (protocol-level)
+/// The first and last are `isFallbackTrigger == true`, which is harmless here: Auto mode
 /// falls back cloud→local, never local→cloud (falling "back" to the cloud
 /// would silently violate a local-only routing decision, P-8).
 public struct KokoroProvider: TTSProvider {
@@ -52,6 +56,26 @@ public struct KokoroProvider: TTSProvider {
         Voice(id: "bf_emma", name: "Emma — British, warm"),
         Voice(id: "bm_george", name: "George — British, deep"),
     ]
+
+    /// Daemon error messages that reject the request rather than the text.
+    static let protocolRejections: Set<String> = [
+        "unauthorized", "invalid request fields", "invalid speed", "request too large",
+    ]
+
+    /// A canonical PCM WAV header is 44 bytes; anything at or below this
+    /// carries no audible samples.
+    static let emptyWAVByteLimit = 64
+
+    /// Daemon messages are content-free by construction (fixed strings and
+    /// exception class names). Belt and braces before they reach a log line.
+    static func logSafe(_ message: String) -> String {
+        let cleaned = message.unicodeScalars.prefix(40).map { scalar -> Character in
+            let isSafe = (scalar.isASCII && scalar.properties.isAlphabetic)
+                || ("0"..."9").contains(Character(scalar)) || scalar == "_"
+            return isSafe ? Character(scalar) : "_"
+        }
+        return cleaned.isEmpty ? "unknown" : String(cleaned)
+    }
 
     private let runtime: KokoroRuntime
 
@@ -128,7 +152,20 @@ public struct KokoroProvider: TTSProvider {
         }
         switch response {
         case .error(let message):
-            throw TTSError.http(status: 500, body: message)
+            // Request-level rejections mean client and daemon disagree about
+            // the protocol or the token: retrying per sentence cannot help.
+            if Self.protocolRejections.contains(message) {
+                SRLog.error("kokoro.rejected", ["reason": Self.logSafe(message)])
+                throw TTSError.http(status: 500, body: message)
+            }
+            // Everything else is the model failing on this particular text.
+            // Logged here because nothing else records it: the daemon log
+            // has the line, but the app log used to show no error at all.
+            let reason = Self.logSafe(message)
+            SRLog.error("kokoro.generation_failed", [
+                "reason": reason, "chars": String(text.count),
+            ])
+            throw TTSError.generationFailed(reason: reason)
         case .ok(let audioFilePath), .incompatible(let audioFilePath):
             // Trust boundary: only accept paths inside the daemon's tmp root.
             // We read the file AND delete its parent directory — a stale or
@@ -152,6 +189,14 @@ public struct KokoroProvider: TTSProvider {
             guard let audio = try? Data(contentsOf: url),
                   AudioPayloadValidator.isWAV(audio) else {
                 throw TTSError.http(status: 500, body: "kokoro: invalid audio file")
+            }
+            // A header-only WAV (zero samples) would fail to decode and stop
+            // the whole read; treat it as "nothing to say" for this text.
+            guard audio.count > Self.emptyWAVByteLimit else {
+                SRLog.error("kokoro.generation_failed", [
+                    "reason": "empty_audio", "chars": String(text.count),
+                ])
+                throw TTSError.generationFailed(reason: "empty_audio")
             }
             SRLog.event("kokoro.ok", [
                 "chars": String(text.count),

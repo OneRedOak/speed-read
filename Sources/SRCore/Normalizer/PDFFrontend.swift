@@ -3,7 +3,11 @@ import Foundation
 // PDF front-end (normalize.py `_frontend_pdf`).
 // Deviation: no ftfy mojibake repair (see Normalizer.swift header).
 extension Normalizer {
-    static func frontendPDF(_ input: String) -> String {
+    /// `citations` and `keepListStructure` default to the reference
+    /// behaviour; `Normalizer.normalize` passes the caller's options.
+    static func frontendPDF(_ input: String,
+                            citations: BareCitationRules = .reference,
+                            keepListStructure: Bool = false) -> String {
         var t = input
         // Line endings: CRLF and stray CR to LF.
         if t.contains("\r") {
@@ -33,6 +37,11 @@ extension Normalizer {
         }
         // Strip trailing whitespace on each line.
         t = t.sub(#"[ \t]+$"#, "", [.anchorsMatchLines])
+        // Deviation: mark list items and drop divider lines while items are
+        // still one per line (see SpeechSafety.swift).
+        if keepListStructure {
+            t = structuringLists(t)
+        }
         // Rejoin hyphenated word splits at line ends (preserve compound hyphens).
         t = t.sub(#"(\S+)-\n(\w+)"#) { m in
             let left = m[1] ?? ""
@@ -47,12 +56,22 @@ extension Normalizer {
         t = t.sub(#"\n{2,}"#, "\u{00}")
         t = t.sub("(?<![.!?:\"'])\\n", " ")
         t = t.replacingOccurrences(of: "\u{00}", with: "\n\n")
-        // Superscript citations copied from PDF with a space: "estimates 2 ." → "estimates."
-        t = t.sub(#"(?<=[a-z]) (\d{1,3}(?:\s*,\s*\d{1,3})*)(?= [.,;:?!])"#, "")
-        // Glued superscript citations: forests11. → forests.
-        t = t.sub(#"(?<=[a-z]{4})\d{2,3}(?=[.,;:?!)\]\s]|$)"#, "")
-        // Post-period superscript citations: automation.1,2 The → automation. The
-        t = t.sub("(?<=[a-z]{4})\\.\\d{1,3}(?:\\s*[,\u{2013}\u{2014}-]\\s*\\d{1,3})*(?=\\s+[A-Z])", ".")
+        // Deviation: bare numbers are only treated as citations when the text
+        // shows that citation style — otherwise "base64." and "covid19," lose
+        // their digits.
+        if citations == .evident {
+            // The whole group first, so "carbon11,12." does not leave ",12."
+            // behind once the single-number rule below has taken the "11".
+            t = t.sub(Self.gluedMultiCitation, "")
+        }
+        if citations != .off {
+            // Superscript citations copied from PDF with a space: "estimates 2 ." → "estimates."
+            t = t.sub(#"(?<=[a-z]) (\d{1,3}(?:\s*,\s*\d{1,3})*)(?= [.,;:?!])"#, "")
+            // Glued superscript citations: forests11. → forests.
+            t = t.sub(#"(?<=[a-z]{4})\d{2,3}(?=[.,;:?!)\]\s]|$)"#, "")
+            // Post-period superscript citations: automation.1,2 The → automation. The
+            t = t.sub("(?<=[a-z]{4})\\.\\d{1,3}(?:\\s*[,\u{2013}\u{2014}-]\\s*\\d{1,3})*(?=\\s+[A-Z])", ".")
+        }
         // Scientific notation: 1.5 x 10^-3 spoken as full phrase.
         let sci: (RxMatch) -> String = { m in
             let raw = m[2] ?? ""
@@ -98,7 +117,10 @@ extension Normalizer {
             t = t.sub("^[\u{2022}\u{2023}\u{25e6}\u{2043}\u{2219}] +", "", [.anchorsMatchLines])
         }
         t = t.sub(#"^- +"#, "", [.anchorsMatchLines])
-        t = t.sub(#"^\d+[.)]\s+"#, "", [.anchorsMatchLines])
+        // Deviation: ordered-list numbers are spoken ("2. Press the key").
+        if !keepListStructure {
+            t = t.sub(#"^\d+[.)]\s+"#, "", [.anchorsMatchLines])
+        }
         return t
     }
 }

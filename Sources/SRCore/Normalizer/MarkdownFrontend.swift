@@ -2,7 +2,8 @@ import Foundation
 
 // Markdown front-end (normalize.py `_frontend_markdown`, rules M1-M10).
 extension Normalizer {
-    static func frontendMarkdown(_ input: String) -> String {
+    /// `keepListStructure` defaults to the reference behaviour.
+    static func frontendMarkdown(_ input: String, keepListStructure: Bool = false) -> String {
         var t = input
 
         // ── M1: YAML frontmatter + Obsidian comments ──
@@ -86,17 +87,25 @@ extension Normalizer {
         }
         // Unordered lists.
         t = t.sub(#"(?:^[-*+]\s+[^\n]+\n?)+"#, options: [.anchorsMatchLines]) { m in
-            m.matched.allMatches(#"^[-*+]\s+(.*)"#, [.anchorsMatchLines])
+            let items = m.matched.allMatches(#"^[-*+]\s+(.*)"#, [.anchorsMatchLines])
                 .map { $0[1] ?? "" }
-                .joined(separator: " ")
+            guard keepListStructure else { return items.joined(separator: " ") }
+            // Deviation: each item ends as its own sentence.
+            return items.map(closingListItem).joined(separator: " ") + "\n"
         }
         // Ordered lists.
         t = t.sub(#"(?:^\d+\.\s+[^\n]+\n?)+"#, options: [.anchorsMatchLines]) { m in
-            m.matched.allMatches(#"^\d+\.\s+(.*)"#, [.anchorsMatchLines])
+            let items = m.matched.allMatches(#"^\d+\.\s+(.*)"#, [.anchorsMatchLines])
                 .map { $0[1] ?? "" }
-                .enumerated()
-                .map { "\($0.offset + 1). \($0.element)" }
-                .joined(separator: " ")
+            guard keepListStructure else {
+                return items.enumerated()
+                    .map { "\($0.offset + 1). \($0.element)" }
+                    .joined(separator: " ")
+            }
+            // Deviation: close each item so the next number is not glued to it.
+            return items.enumerated()
+                .map { "\($0.offset + 1). " + closingListItem($0.element) }
+                .joined(separator: " ") + "\n"
         }
         // Horizontal rules.
         t = t.sub(#"^(?:---|\*\*\*|___)\s*$"#, "", [.anchorsMatchLines])

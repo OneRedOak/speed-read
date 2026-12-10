@@ -15,8 +15,18 @@ import SRCore
 /// configured, the failed chunk is retried on the fallback and all
 /// subsequent chunks go straight there. Fallback is one-way, cloud→local —
 /// never local→cloud (that would violate P-8 routing guarantees).
+///
+/// Skipping: when the local engine cannot turn one fragment into audio
+/// (`TTSError.generationFailed`), that fragment is skipped and the read goes
+/// on — one unpronounceable scrap of text must never cost the listener the
+/// whole read. The read still fails when the engine itself looks broken
+/// (`maxAdjacentEngineFailures` fragments in a row raise real errors) or when
+/// nothing at all could be spoken.
 final class SynthesisPipeline: @unchecked Sendable {
     static let maxInFlight = 3
+    /// Adjacent fragments that may fail with an engine error (not a plain
+    /// "nothing to say") before the read is stopped as a broken engine.
+    static let maxAdjacentEngineFailures = 3
     /// Include the current sentence plus a small startup/latency cushion.
     static let maxBufferedChunks = 6
 
@@ -38,6 +48,11 @@ final class SynthesisPipeline: @unchecked Sendable {
         let historyID: @Sendable (String) -> Void
         let fellBack: @MainActor @Sendable () -> Void
         let failed: @MainActor @Sendable (TTSError) -> Void
+        /// A fragment was skipped (index, content-free reason). The receiver
+        /// owns timeline continuity for that index — the playback timeline
+        /// is strictly ordered and stalls on a missing sentence. When nil,
+        /// the pipeline delivers a silent placeholder through `deliver`.
+        var skipped: (@MainActor @Sendable (Int, String) -> Void)? = nil
     }
 
     private var task: Task<Void, Never>?
@@ -60,6 +75,9 @@ final class SynthesisPipeline: @unchecked Sendable {
         let budget = AtomicBudget(remaining: cloudBudgetRemaining)
         let flights = SynthesisSingleFlight()
         self.flights = flights
+        let engineFailures = AdjacentFailureTracker(
+            limit: min(Self.maxAdjacentEngineFailures, max(chunks.count, 1)))
+        let spokenChunks = AtomicCounter()
 
         // Preceding sentence text per chunk for free ElevenLabs prosody
         // continuity (`previous_text`). Never passes future unsent text, so
@@ -160,19 +178,56 @@ final class SynthesisPipeline: @unchecked Sendable {
             var route = useFallback.value ? (fallback ?? primary) : primary
             let audio: Data
             do {
-                audio = try await synthesizeOn(route, chunk: chunk)
-            } catch let error as TTSError where error.isFallbackTrigger && fallback != nil && !route.provider.isLocal {
-                // Flip to fallback for this and all subsequent chunks (T-7).
-                useFallback.set(true)
-                if fallbackFlag.trip() {
-                    SRLog.event("pipeline.fallback", ["trigger": error.logCategory])
-                    await MainActor.run { callbacks.fellBack() }
+                do {
+                    audio = try await synthesizeOn(route, chunk: chunk)
+                } catch let error as TTSError where error.isFallbackTrigger && fallback != nil && !route.provider.isLocal {
+                    // Flip to fallback for this and all subsequent chunks (T-7).
+                    useFallback.set(true)
+                    if fallbackFlag.trip() {
+                        SRLog.event("pipeline.fallback", ["trigger": error.logCategory])
+                        await MainActor.run { callbacks.fellBack() }
+                    }
+                    route = fallback!
+                    audio = try await synthesizeOn(route, chunk: chunk)
                 }
-                route = fallback!
-                audio = try await synthesizeOn(route, chunk: chunk)
+            } catch TTSError.generationFailed(let firstReason) where route.provider.isLocal {
+                // The engine answered, but not with audio for this text.
+                var reason = firstReason
+                if !Self.isNothingToSay(reason) {
+                    // A real exception may be a one-off (GPU hiccup): one
+                    // more attempt before giving up on the fragment.
+                    do {
+                        let retried = try await synthesizeOn(route, chunk: chunk)
+                        guard !Task.isCancelled else { return }
+                        spokenChunks.increment()
+                        await callbacks.deliver(chunk.id, retried)
+                        return
+                    } catch TTSError.generationFailed(let again) {
+                        reason = again
+                    }
+                    // Several neighbours failing the same way is a broken
+                    // engine, not unreadable text: stop instead of "playing"
+                    // silence.
+                    guard engineFailures.record(chunk.id) else {
+                        throw TTSError.generationFailed(reason: reason)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                SRLog.event("pipeline.chunk_skipped", [
+                    "index": String(chunk.id),
+                    "chars": String(chunk.text.count),
+                    "reason": reason,
+                ])
+                if let skipped = callbacks.skipped {
+                    await skipped(chunk.id, reason)
+                } else {
+                    await callbacks.deliver(chunk.id, SilentAudio.wav())
+                }
+                return
             }
 
             guard !Task.isCancelled else { return }
+            spokenChunks.increment()
             await callbacks.deliver(chunk.id, audio)
         }
 
@@ -229,7 +284,20 @@ final class SynthesisPipeline: @unchecked Sendable {
                     _ = spawnNext()
                 }
             }
+            // Every fragment was skipped: the read "finished" without a word
+            // being spoken. Say so instead of ending in silence.
+            if !Task.isCancelled, !chunks.isEmpty, spokenChunks.value == 0, errorFlag.trip() {
+                await MainActor.run {
+                    callbacks.failed(.generationFailed(reason: TTSError.noAudioReason))
+                }
+            }
         }
+    }
+
+    /// Reasons that mean "this text has nothing to pronounce" rather than
+    /// "the engine raised an error".
+    static func isNothingToSay(_ reason: String) -> Bool {
+        reason == TTSError.noAudioReason || reason == "empty_audio"
     }
 
     func cancel() {
@@ -252,6 +320,50 @@ private final class OnceFlag: @unchecked Sendable {
         if tripped { return false }
         tripped = true
         return true
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private var stored = 0
+    private let lock = NSLock()
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func increment() {
+        lock.lock()
+        stored += 1
+        lock.unlock()
+    }
+}
+
+/// Tracks which chunk indices failed with an engine error, independent of
+/// completion order (after a cloud→local fallback several workers finish out
+/// of order).
+private final class AdjacentFailureTracker: @unchecked Sendable {
+    private let limit: Int
+    private var failed: Set<Int> = []
+    private let lock = NSLock()
+
+    init(limit: Int) {
+        self.limit = max(limit, 1)
+    }
+
+    /// Record a failed chunk. Returns false when it completes a run of
+    /// `limit` adjacent failed chunks.
+    func record(_ id: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        failed.insert(id)
+        var run = 1
+        var cursor = id - 1
+        while failed.contains(cursor) { run += 1; cursor -= 1 }
+        cursor = id + 1
+        while failed.contains(cursor) { run += 1; cursor += 1 }
+        return run < limit
     }
 }
 
@@ -363,6 +475,8 @@ extension TTSError: Equatable {
         case (.http(let a, _), .http(let b, _)):
             return a == b
         case (.network(let a), .network(let b)):
+            return a == b
+        case (.generationFailed(let a), .generationFailed(let b)):
             return a == b
         default:
             return false

@@ -37,7 +37,8 @@ extension Normalizer {
             + months + #")[A-Z][a-z]+))?(?:,?\s*\d{4})\s*)*)\)\s*"#
     }()
 
-    static func phaseA(_ input: String) -> String {
+    /// `citations` defaults to the reference behaviour.
+    static func phaseA(_ input: String, citations: BareCitationRules = .reference) -> String {
         var t = input
         t = t.sub(NormalizerData.chemPattern) { m in
             NormalizerData.chem[m.matched] ?? m.matched
@@ -58,17 +59,25 @@ extension Normalizer {
         t = t.sub(#"https?://\S+"#, "")
         t = t.sub(#"(?i)\bdoi:\s*\S+"#, "")
         // Citation references (scientific papers).
-        t = t.sub("(?<=[a-z]{4})\\d+(?:\\s*[,\u{2013}\u{2014}-]\\s*\\d+)+(?=[\\s.,;:?!'\")\\]]|$)", "")
+        if citations != .off {
+            t = t.sub("(?<=[a-z]{4})\\d+(?:\\s*[,\u{2013}\u{2014}-]\\s*\\d+)+(?=[\\s.,;:?!'\")\\]]|$)", "")
+        }
         t = t.sub("(?<=et al\\.)\\d+(?:\\s*[,\u{2013}\u{2014}-]\\s*\\d+)*", "")
         t = t.sub(#"\s*\[\d+(?:\s*[,;"# + "\u{2013}\u{2014}" + #"-]\s*\d+)*\]\s*"#, " ")
         // Mid-sentence superscript citations: "study 4 that" → "study that".
-        t = t.sub(NormalizerData.citePattern) { m in
-            let prev = (m[1] ?? "").lowercased()
-            if NormalizerData.numContextWords.contains(prev)
-                || (m[1] ?? "").allSatisfy({ $0.isNumber }) && !(m[1] ?? "").isEmpty {
-                return m.matched
+        // Deviation: reference behaviour only. A small number between a word
+        // and a function word is far more often content than a citation
+        // ("Claude 4 is", "3 of the 12", "affects 4 of the 7 regions"), and
+        // nothing in the text can tell the two apart.
+        if citations == .reference {
+            t = t.sub(NormalizerData.citePattern) { m in
+                let prev = (m[1] ?? "").lowercased()
+                if NormalizerData.numContextWords.contains(prev)
+                    || (m[1] ?? "").allSatisfy({ $0.isNumber }) && !(m[1] ?? "").isEmpty {
+                    return m.matched
+                }
+                return (m[1] ?? "") + " "
             }
-            return (m[1] ?? "") + " "
         }
         // Author-year citations: "(Smith et al., 2020; Lee and Kim, 2021)".
         t = t.sub(authorYearCitationPattern, " ")

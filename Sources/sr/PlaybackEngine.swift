@@ -157,7 +157,7 @@ final class PlaybackEngine: ObservableObject {
     private var segments: [Segment] = []
     private var segmentStartFrames: [AVAudioFramePosition] = []
     private var totalFrames: AVAudioFramePosition = 0
-    private var pendingFeeds: [Int: Data] = [:]
+    private var pendingFeeds: [Int: (data: Data, isGap: Bool)] = [:]
     private var receivedCount = 0
     private var appendedCount = 0
     private var pendingDecodes = 0
@@ -263,19 +263,24 @@ final class PlaybackEngine: ObservableObject {
 
     /// Deliver audio for sentence `index` (may arrive out of order; the
     /// timeline appends strictly in order).
-    func feed(index: Int, audio: Data) {
+    ///
+    /// `isGap` marks a stand-in for a fragment that could not be synthesized
+    /// (see `SilentAudio`): it keeps the ordered timeline moving but adds no
+    /// sentence pause of its own, so a skipped scrap is not heard as a
+    /// doubled gap.
+    func feed(index: Int, audio: Data, isGap: Bool = false) {
         guard isActive else { return }
-        pendingFeeds[index] = audio
-        while let data = pendingFeeds[receivedCount] {
+        pendingFeeds[index] = (audio, isGap)
+        while let next = pendingFeeds[receivedCount] {
             let index = receivedCount
             pendingFeeds[index] = nil
             receivedCount += 1
-            enqueueDecode(sentence: index, data: data)
+            enqueueDecode(sentence: index, data: next.data, isGap: next.isGap)
         }
     }
 
-    private func enqueueDecode(sentence index: Int, data: Data) {
-        let pauseFrames = index == 0 ? 0 : AVAudioFrameCount(
+    private func enqueueDecode(sentence index: Int, data: Data, isGap: Bool) {
+        let pauseFrames = index == 0 || isGap ? 0 : AVAudioFrameCount(
             Double(sentencePauseMS) / 1000.0 * Self.sampleRate)
         let sessionGen = sessionGeneration
         let previous = decodeChain

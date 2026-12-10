@@ -47,9 +47,32 @@ import Testing
             Issue.record("fixture \(fixture) not found")
             return
         }
-        let got = Self.trimOneTrailingNewline(Normalizer.normalize(pair.input))
+        // `.reference` switches off sr's documented deviations (citation
+        // gating, unspeakable-scalar removal, list structure) so the port
+        // is still compared byte-for-byte with normalize.py.
+        let got = Self.trimOneTrailingNewline(
+            Normalizer.normalize(pair.input, options: .reference))
         let want = Self.trimOneTrailingNewline(pair.expected)
         #expect(got == want, "\(fixture): \(Self.firstDivergence(got, want))")
+    }
+
+    /// The reference's own golden output shows the defect the standard
+    /// options fix: its citation rule eats real numbers.
+    @Test func standardOptionsKeepNumbersTheReferenceDrops() {
+        guard let sciNot = FixtureLoader.pair(named: "19-pdf-scinot"),
+              let currency = FixtureLoader.pair(named: "26-prose-currency") else {
+            Issue.record("fixtures not found")
+            return
+        }
+        let referenceSciNot = sciNot.expected
+        let standardSciNot = Normalizer.normalize(sciNot.input)
+        #expect(referenceSciNot.contains("The value to the negative was negligible"))
+        #expect(standardSciNot.contains("The value 10 to the negative 9 was negligible"))
+
+        let referenceCurrency = currency.expected
+        let standardCurrency = Normalizer.normalize(currency.input)
+        #expect(referenceCurrency.contains("in a to 40 unit range"))
+        #expect(standardCurrency.contains("in a 30 to 40 unit range"))
     }
 
     @Test func frontendDetection() {

@@ -329,6 +329,10 @@ enum HeadlessCLI {
                         pipeline.cancel()
                         playback.stop()
                         finish(3)
+                    },
+                    skipped: { index, reason in
+                        print("SKIPPED-FRAGMENT: sentence \(index + 1) (\(reason))")
+                        playback.feed(index: index, audio: SilentAudio.wav(), isGap: true)
                     }
                 )
             )
@@ -361,6 +365,9 @@ enum HeadlessCLI {
         case .network(let detail) where detail.hasPrefix("kokoro"):
             return "local voice unavailable"
         case .network: return "provider network error"
+        case .generationFailed(let reason) where SynthesisPipeline.isNothingToSay(reason):
+            return "local voice found nothing readable"
+        case .generationFailed: return "local voice engine failed repeatedly"
         case .budgetExceeded: return "daily cloud budget reached"
         case .cancelled: return "cancelled"
         }

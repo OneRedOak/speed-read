@@ -56,8 +56,16 @@ public enum TTSError: Error, Sendable {
     /// still happen before fallback/failure handling.
     case invalidAudio(historyItemID: String?, billedCharacters: Int?)
     case network(underlying: String)
+    /// The engine is healthy but produced no usable audio for THIS text
+    /// (nothing pronounceable, or a one-off generation error). `reason` is a
+    /// content-free code such as `no_audio` or an exception class name.
+    /// The pipeline skips the fragment instead of stopping the read.
+    case generationFailed(reason: String)
     case budgetExceeded
     case cancelled
+
+    /// Reason reported when the model yields zero audio for a text.
+    public static let noAudioReason = "no_audio"
 
     /// Errors that should trigger cloud→local fallback in Auto mode.
     public var isFallbackTrigger: Bool {
@@ -66,7 +74,7 @@ public enum TTSError: Error, Sendable {
         case .invalidAudio: return true
         case .network: return true
         case .missingAPIKey: return true
-        case .budgetExceeded, .cancelled: return false
+        case .generationFailed, .budgetExceeded, .cancelled: return false
         }
     }
 }
@@ -118,6 +126,7 @@ extension TTSError {
         case .http(let status, _): return "http_\(status)"
         case .invalidAudio: return "invalid_audio"
         case .network: return "network"
+        case .generationFailed: return "generation_failed"
         case .budgetExceeded: return "budget_exceeded"
         case .cancelled: return "cancelled"
         }

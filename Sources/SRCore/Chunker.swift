@@ -17,10 +17,20 @@ public struct Chunk: Sendable, Identifiable {
 /// Sentence segmentation via NLTokenizer, with merging of very short
 /// fragments (initials, list numbers) into their successor so we don't
 /// pay per-request overhead on 3-character chunks.
+///
+/// Pieces with nothing to pronounce are dropped: a stray bullet, pipe,
+/// divider ("-- --") or object-replacement character at the edge of a
+/// selection otherwise becomes its own "sentence", which a TTS engine
+/// answers with no audio at all.
 public enum Chunker {
     public static let minChunkLength = 8
     public static let maxChunkLength = 5_000
     public static let maxReadCharacters = 250_000
+
+    /// True when the text has at least one letter or digit to pronounce.
+    public static func isSpeakable(_ text: String) -> Bool {
+        text.contains { $0.isLetter || $0.isNumber }
+    }
 
     public static func split(_ text: String) -> [Chunk] {
         let tokenizer = NLTokenizer(unit: .sentence)
@@ -44,22 +54,34 @@ public enum Chunker {
 
         // Bound pathological sentences (minified text, giant URLs, OCR without
         // punctuation) before they reach provider/request-size limits.
-        let bounded = raw.flatMap(splitLongPiece)
+        let bounded = raw.flatMap(splitLongPiece).filter { isSpeakable($0.text) }
 
         // Merge fragments shorter than minChunkLength into the next sentence.
-        var merged: [(text: String, offset: Int)] = []
+        // A bare list number ("2.") always pulls its item in, even when an
+        // earlier short fragment already made the chunk long enough —
+        // otherwise "Steps:" + "1." is cut off from "Open the app."
+        var merged: [(text: String, offset: Int, pullsNext: Bool)] = []
         for piece in bounded {
-            if let last = merged.last, last.text.count < minChunkLength,
+            let isListNumber = isBareListNumber(piece.text)
+            if let last = merged.last,
+               last.text.count < minChunkLength || last.pullsNext,
                last.text.count + 1 + piece.text.count <= maxChunkLength {
-                merged[merged.count - 1] = (last.text + " " + piece.text, last.offset)
+                merged[merged.count - 1] = (last.text + " " + piece.text, last.offset, isListNumber)
             } else {
-                merged.append(piece)
+                merged.append((piece.text, piece.offset, isListNumber))
             }
         }
 
         return merged.enumerated().map { index, piece in
             Chunk(id: index, text: piece.text, offset: piece.offset)
         }
+    }
+
+    /// "1.", "12)" — a list marker the tokenizer split off as its own sentence.
+    private static func isBareListNumber(_ text: String) -> Bool {
+        guard text.count >= 2, text.count <= 4,
+              let last = text.last, last == "." || last == ")" else { return false }
+        return text.dropLast().allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     private static func splitLongPiece(

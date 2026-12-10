@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Fixed reads that beeped and stopped — or never started — because of one
+  stray character. A triple-click often picks up an invisible object marker,
+  bullet, pipe, or divider next to the paragraph; that scrap became its own
+  "sentence", the offline voice produced no audio for it, and the whole read
+  was cancelled with the system alert sound. Now: invisible and unspeakable
+  characters are removed before chunking, a fragment with no letter or digit
+  never becomes a chunk, divider lines are dropped, and if the offline voice
+  still cannot read one fragment the read skips it and carries on (a status
+  line says how many fragments were skipped; no beep). A read only stops when
+  the engine fails on several neighbouring fragments or nothing at all could
+  be spoken. The daemon reports "nothing to pronounce" as its own `no_audio`
+  code, and the app log now records local generation failures
+  (`kokoro.generation_failed`, `pipeline.chunk_skipped`, `speak.failed` —
+  counts and categories only).
+
+- Fixed numbers silently disappearing from ordinary text ("Claude 4 is the
+  latest" was read as "Claude is the latest"; "3 of the 12", "base64",
+  "covid19" lost digits). The rules that remove superscript citation numbers
+  from scientific papers now run only when the text actually shows that
+  citation style, and the rule that deleted a small number between two
+  words ("study 4 that") no longer runs at all; bracketed `[12]` and
+  author-year citations are still removed everywhere. Numbered lists keep their numbers and each list item is
+  read as its own sentence. `Normalizer.Options.reference` keeps the exact
+  normalize.py behaviour for the parity fixtures.
+
 - Forensic performance, reliability, ElevenLabs, and UI audit pass:
   - **Audio & playback**: moved MP3/WAV decoding 100% in memory via `AudioToolbox` (zero `/tmp` audio files on disk); upgraded WSOLA time-stretch to SIMD `vDSP_conv` normalized cross-correlation with raised-cosine cross-fades and silence-cadence preservation (eliminates plosive/onset artifacts and speeds up stretching); added conservative edge-silence capping and 5 ms seek de-click micro-fades; replaced `playerTime × renderRate` estimation with exact per-buffer `ScheduledSpan` frame tracking (zero drift over long reads); fixed task cancellation on stop/seek, paused-state engine wakeups, and Bluetooth reconfiguration retries.
   - **Local Kokoro & pipeline**: serialized local pipeline requests so chunk 0 always reaches the GPU first (eliminates head-of-line inversion); passed the user's selected voice to daemon warmup (defaulting new installs to `af_heart`); bounded Metal cache & GC flushes instead of flushing every sentence; tightened daemon readiness polling to 100 ms and added 5 MB log rotation.

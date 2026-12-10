@@ -16,6 +16,9 @@ Protocol (one JSON object per line, UTF-8):
              "speed": "1.0", "lang_code": "a"}
   response: {"status": "ok", "audio_file": "/abs/path.wav"}
         or  {"status": "error", "message": "..."}
+  "message" is content-free: a fixed code or an exception class name.
+  "no_audio" means the model had nothing to pronounce for this text (a stray
+  symbol, a divider) — the client skips that fragment and keeps reading.
   The CLIENT owns the returned WAV file and its parent temp directory and
   must delete both after reading. Orphaned temp dirs are swept at daemon
   startup.
@@ -169,6 +172,17 @@ class CancelledError(Exception):
     """Raised when a generation is cancelled (client disconnected)."""
 
 
+class NoAudioError(Exception):
+    """The model produced no samples for this text: nothing to pronounce.
+
+    Distinct from a real failure so the client can skip the fragment instead
+    of stopping the whole read.
+    """
+
+
+NO_AUDIO_MESSAGE = "no_audio"
+
+
 def _generate_segments(text, voice, speed, lang_code, cancel_check, depth=0):
     """Yield audio segments, splitting the text on a known mlx-audio bug.
 
@@ -270,10 +284,13 @@ def generate_audio(text, voice, speed, lang_code, cancel_check=None):
     try:
         pairs = _generate_segments(text, voice, speed, lang_code, cancel_check)
         segments = [_trim_edge_silence(audio, rate) for audio, rate in pairs]
+        # A zero-length segment is as empty as no segment: writing it out
+        # yields a header-only WAV the client cannot decode.
+        segments = [segment for segment in segments if segment.size > 0]
         sample_rate = pairs[-1][1] if pairs else None
 
         if not segments or sample_rate is None:
-            raise RuntimeError("model produced no audio")
+            raise NoAudioError()
 
         audio = np.concatenate(segments) if len(segments) > 1 else segments[0]
         audio_write(out_path, audio, sample_rate, format="wav")
@@ -453,6 +470,9 @@ def handle_client(conn):
 
     except CancelledError:
         log("generation cancelled (client disconnected)")
+    except NoAudioError:
+        log("no audio for request (nothing to pronounce)")
+        send({"status": "error", "message": NO_AUDIO_MESSAGE})
     except Exception as e:
         # Content-free (P-5): exception messages can embed request fragments,
         # so neither logs nor the wire response include them.

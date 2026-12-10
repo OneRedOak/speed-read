@@ -148,6 +148,84 @@ class GenerationFailureTests(unittest.TestCase):
         self.assertEqual(model.generate.call_count, 1)
 
 
+class NoAudioTests(unittest.TestCase):
+    """Text with nothing to pronounce is a skippable fragment, not a failure."""
+
+    def _handle(self, generate_side_effect):
+        import json
+        from unittest.mock import patch, Mock
+
+        conn = Mock()
+        request = json.dumps({"token": "test", "text": "|", "voice": "bm_george"}).encode()
+        with patch.object(server, "AUTH_TOKEN", "test"), \
+                patch.object(server, "_read_request_line", return_value=request), \
+                patch.object(server, "_client_gone", return_value=False), \
+                patch.object(server, "generate_audio", side_effect=generate_side_effect), \
+                patch.object(server, "_release_model_scratch"), patch.object(server, "log"):
+            server.handle_client(conn)
+        return json.loads(conn.sendall.call_args.args[0])
+
+    def test_no_audio_is_reported_with_its_own_code(self):
+        response = self._handle(server.NoAudioError())
+        self.assertEqual(response, {"status": "error", "message": "no_audio"})
+
+    def test_client_knows_every_request_level_rejection(self):
+        """The Swift client stops a read on request-level rejections and
+        skips a fragment on anything else; the two lists must not drift."""
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[2]
+        daemon = (root / "daemon" / "sr_tts_server.py").read_text()
+        client = (root / "Sources" / "SRCore" / "Kokoro" / "KokoroProvider.swift").read_text()
+        literals = set(re.findall(r'"status": "error", "message": "([^"]+)"', daemon))
+        literals.discard("...")  # protocol docstring placeholder
+        self.assertEqual(
+            literals,
+            {"request too large", "unauthorized", "invalid request fields", "invalid speed"})
+        block = client[client.index("static let protocolRejections"):]
+        block = block[:block.index("]")]
+        for message in literals:
+            self.assertIn(f'"{message}"', block)
+
+    def test_other_failures_still_report_only_the_exception_class(self):
+        response = self._handle(RuntimeError("secret text"))
+        self.assertEqual(response, {"status": "error", "message": "RuntimeError"})
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "numpy not installed")
+    def test_model_yielding_nothing_raises_no_audio(self):
+        import sys
+        import tempfile
+        # Import before patching sys.modules: a first import inside
+        # patch.dict is rolled back on exit, and numpy's C extension cannot
+        # be loaded twice in one process.
+        import numpy  # noqa: F401
+        from unittest.mock import patch, Mock
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(server, "TMP_ROOT", tmp), \
+                patch.object(server, "_generate_segments", return_value=[]), \
+                patch.dict(sys.modules, {"mlx_audio": Mock(), "mlx_audio.audio_io": Mock()}):
+            with self.assertRaises(server.NoAudioError):
+                server.generate_audio("|", "bm_george", 1.0, "b")
+            # The temp dir for the failed generation is cleaned up.
+            self.assertEqual(list(pathlib.Path(tmp).iterdir()), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "numpy not installed")
+    def test_zero_length_segments_count_as_no_audio(self):
+        import sys
+        import tempfile
+        import numpy as np
+        from unittest.mock import patch, Mock
+
+        empty = [(np.zeros(0, dtype=np.float32), 24000)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(server, "TMP_ROOT", tmp), \
+                patch.object(server, "_generate_segments", return_value=empty), \
+                patch.dict(sys.modules, {"mlx_audio": Mock(), "mlx_audio.audio_io": Mock()}):
+            with self.assertRaises(server.NoAudioError):
+                server.generate_audio("|", "bm_george", 1.0, "b")
+
+
 class WarmupAndScratchPolicyTests(unittest.TestCase):
     def test_select_warmup_voice_uses_configured_or_falls_back_safely(self):
         from unittest.mock import patch

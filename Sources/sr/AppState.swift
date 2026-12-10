@@ -165,6 +165,8 @@ final class AppState: ObservableObject {
     private var speakGeneration = 0
     private var preparationGeneration = 0
     private var activeUsesCloud = false
+    /// Fragments skipped in the current read (unpronounceable text).
+    private var skippedFragments = 0
 
     init(
         store: SettingsStore = SettingsStore(),
@@ -545,6 +547,7 @@ final class AppState: ObservableObject {
         pipeline.cancel()
         speakGeneration += 1
         let generation = speakGeneration
+        skippedFragments = 0
 
         playback.startSession(totalSentences: chunks.count)
         activeUsesCloud = !routes.isLocal
@@ -613,6 +616,17 @@ final class AppState: ObservableObject {
                 failed: { [weak self] error in
                     guard let self, self.speakGeneration == generation else { return }
                     self.handleSynthesisError(error)
+                },
+                skipped: { [weak self] index, _ in
+                    guard let self, self.speakGeneration == generation else { return }
+                    // Keep the ordered timeline moving past the fragment, and
+                    // say so: text was left out, even if it was only a stray
+                    // symbol. No beep — the read is still going.
+                    self.playback.feed(index: index, audio: SilentAudio.wav(), isGap: true)
+                    self.skippedFragments += 1
+                    self.flashStatus(self.skippedFragments == 1
+                        ? "Skipped 1 fragment the voice couldn't read"
+                        : "Skipped \(self.skippedFragments) fragments the voice couldn't read")
                 }
             )
         )
@@ -823,6 +837,8 @@ final class AppState: ObservableObject {
 
     private func handleSynthesisError(_ error: TTSError) {
         stop()
+        // Content-free: a fixed category, never provider text.
+        SRLog.error("speak.failed", ["category": error.logCategory])
         NSSound.beep()
         switch error {
         case .missingAPIKey:
@@ -843,6 +859,12 @@ final class AppState: ObservableObject {
             reportError("Offline voice unavailable — check Settings → Offline Voices.", action: .openSettings)
         case .network:
             reportError("Could not reach ElevenLabs.")
+        case .generationFailed(let reason) where SynthesisPipeline.isNothingToSay(reason):
+            reportError("The offline voice found nothing it could read in that selection.")
+        case .generationFailed:
+            reportError(
+                "The offline voice engine keeps failing — restart it in Settings → Offline Voices.",
+                action: .openSettings)
         case .cancelled:
             return
         case .budgetExceeded:
