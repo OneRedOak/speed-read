@@ -663,6 +663,14 @@ struct SettingsView: View {
                 LabeledContent("Pause / Resume:") {
                     ShortcutRecorderField(name: .pauseResume)
                 }
+                LabeledContent("Back 5 seconds:") {
+                    ShortcutRecorderField(name: .rewind)
+                }
+                LabeledContent("Forward 5 seconds:") {
+                    ShortcutRecorderField(name: .forward)
+                }
+                Text("Back and Forward work from any app while something is being read. Hold the keys to keep going.")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Text("Pause between sentences")
                     Spacer()
@@ -807,6 +815,15 @@ struct SettingsView: View {
                 )
                 Text("Includes Heart, Bella, Michael, and other English voices. Runs 100% locally on Apple Silicon.")
                     .font(.caption).foregroundStyle(.secondary)
+                if state.kokoroInstalled {
+                    Picker("Keep engine ready", selection: $state.engineKeepAlive) {
+                        ForEach(SettingsStore.EngineKeepAlive.allCases, id: \.self) { choice in
+                            Text(choice.label).tag(choice)
+                        }
+                    }
+                    Text("How long the voice stays loaded after a read. While it is loaded a read starts almost at once; after that, the next read waits a few seconds for it to load again. A loaded voice uses under 1 GB of memory.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     if !state.kokoroInstalled {
                         Button(state.kokoroNeedsUpdate ? "Update Offline Voices" : "Install Offline Voices") {

@@ -98,6 +98,33 @@ class IdleWatchdogTests(unittest.TestCase):
             server.active_clients = original_active
 
 
+class KeepLoadedTests(unittest.TestCase):
+    """sr asks for a long idle timeout so the model stays loaded between reads."""
+
+    def test_a_long_timeout_keeps_an_idle_engine_alive(self):
+        from unittest.mock import patch
+
+        original_time = server.last_request_time
+        original_active = server.active_clients
+        try:
+            server.last_request_time = 1_000_000
+            server.active_clients = 0
+            one_year = 365 * 24 * 3600
+            with patch.object(server, "IDLE_TIMEOUT", one_year):
+                # Idle for a week: still loaded.
+                should_exit, remaining, _ = server._idle_state(1_000_000 + 7 * 24 * 3600)
+                self.assertFalse(should_exit)
+                self.assertGreater(remaining, 0)
+            with patch.object(server, "IDLE_TIMEOUT", 3600):
+                should_exit, _, _ = server._idle_state(1_000_000 + 3599)
+                self.assertFalse(should_exit)
+                should_exit, _, _ = server._idle_state(1_000_000 + 3601)
+                self.assertTrue(should_exit)
+        finally:
+            server.last_request_time = original_time
+            server.active_clients = original_active
+
+
 class OutputVersionTests(unittest.TestCase):
     def test_successful_response_identifies_live_output_semantics(self):
         import json

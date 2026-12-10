@@ -44,6 +44,7 @@ Then, one-time setup:
 |---|---|
 | Speak selection | Select text anywhere, press **⌥⇧/** (re-press replaces the current read) |
 | Pause / resume | **⌥⇧.** or the menu panel |
+| Back 5 seconds | **⌥⇧,** from any app while reading; hold to keep going back. Forward has no default key — set one in Settings |
 | Seek, restart, stop, speed | Menu bar panel — transport buttons, slider, one-click speed presets |
 | Speak clipboard | Menu → Speak Clipboard |
 | Change hotkeys | Menu → Settings… |

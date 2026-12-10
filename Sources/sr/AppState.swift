@@ -13,6 +13,13 @@ extension KeyboardShortcuts.Name {
     /// ⌥⇧. — pause/resume (F-2).
     static let pauseResume = Self("pauseResume",
         default: .init(.period, modifiers: [.option, .shift]))
+    /// ⌥⇧, — back 5 seconds, repeating while held. The key sits beside
+    /// pause (.) and speak (/).
+    static let rewind = Self("rewind",
+        default: .init(.comma, modifiers: [.option, .shift]))
+    /// Forward 5 seconds. Unassigned by default — it is rarely needed, and
+    /// every global shortcut takes a key combination away from other apps.
+    static let forward = Self("forward")
 }
 
 /// Central controller: hotkeys → routing → capture → normalize → chunk →
@@ -151,6 +158,29 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// How long the offline engine stays loaded after its last read.
+    @Published var engineKeepAlive: SettingsStore.EngineKeepAlive {
+        didSet {
+            guard engineKeepAlive != oldValue else { return }
+            settings.engineKeepAlive = engineKeepAlive
+            // The timeout is fixed when the engine starts. Restart an idle
+            // engine so the choice applies now; during a read the engine is
+            // left alone and its next start picks the setting up.
+            if servicesEnabled, kokoroDaemonRunning, !playback.isActive {
+                restartKokoroDaemon()
+            }
+        }
+    }
+
+    /// Global back/forward hotkeys: seconds per step and hold-to-repeat pacing.
+    nonisolated static let seekStepSeconds: Double = 5
+    nonisolated static let seekRepeatDelay: Duration = .milliseconds(400)
+    nonisolated static let seekRepeatInterval: Duration = .milliseconds(200)
+    /// Upper bound on repeats from one press, in case a key-up never arrives.
+    nonisolated static let maxSeekRepeats = 30
+    private let seekHolds = KeyHoldTracker()
+    private var seekRepeatTask: Task<Void, Never>?
+
     private var statusClearTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var preparationTask: Task<Void, Never>?
@@ -193,6 +223,7 @@ final class AppState: ObservableObject {
         backendMode = store.backendMode
         autoDeleteHistory = store.autoDeleteHistory
         cacheEnabled = store.cacheEnabled
+        engineKeepAlive = store.engineKeepAlive
 
         dailyBudget = ledger.dailyBudget
         largeReadThreshold = ledger.largeReadThreshold
@@ -215,6 +246,20 @@ final class AppState: ObservableObject {
         }
         KeyboardShortcuts.onKeyDown(for: .pauseResume) { [weak self] in
             Task { @MainActor in self?.playback.togglePauseResume() }
+        }
+        // Back / forward: one step per press, repeating while the key is
+        // held. Press and release are recorded synchronously (see
+        // KeyHoldTracker) so a release can never be overtaken by its press.
+        let holds = seekHolds
+        let seekKeys: [(KeyboardShortcuts.Name, Double)] = [
+            (.rewind, -Self.seekStepSeconds), (.forward, Self.seekStepSeconds),
+        ]
+        for (name, delta) in seekKeys {
+            KeyboardShortcuts.onKeyDown(for: name) { [weak self] in
+                let press = holds.press()
+                Task { @MainActor in self?.globalSeek(by: delta, press: press) }
+            }
+            KeyboardShortcuts.onKeyUp(for: name) { holds.release() }
         }
 
         if !accessibilityGranted {
@@ -312,11 +357,41 @@ final class AppState: ObservableObject {
         errorAction = nil
     }
 
-    private func reportError(_ message: String, action: ErrorAction? = nil) {
+    private func reportError(_ message: String, action: ErrorAction? = nil, announce: Bool = false) {
         lastError = message
         errorAction = action
         statusMessage = nil
         statusClearTask?.cancel()
+        if announce { self.announce(message) }
+    }
+
+    /// Feedback for hotkey-driven actions. A hotkey is pressed from another
+    /// app with the menu panel closed, so the message is also shown in a
+    /// floating notice (never when sr itself is frontmost: its own window
+    /// already shows it).
+    private func announce(_ message: String, isProblem: Bool = true) {
+        guard servicesEnabled, !NSApp.isActive else { return }
+        StatusHUD.shared.show(message, isProblem: isProblem)
+    }
+
+    /// Global back/forward hotkey: one step now, then more while the key
+    /// stays down. Does nothing unless a read is active.
+    private func globalSeek(by delta: Double, press: Int) {
+        seekRepeatTask?.cancel()
+        seekRepeatTask = nil
+        guard playback.isActive else { return }
+        playback.seek(by: delta)
+        seekRepeatTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.seekRepeatDelay)
+            var repeats = 0
+            while !Task.isCancelled, repeats < Self.maxSeekRepeats {
+                guard let self, self.seekHolds.isHeld(press), self.playback.isActive else { return }
+                if delta < 0, self.playback.currentSeconds <= 0 { return }
+                self.playback.seek(by: delta)
+                repeats += 1
+                try? await Task.sleep(for: Self.seekRepeatInterval)
+            }
+        }
     }
 
     // MARK: - Primary flows
@@ -332,7 +407,7 @@ final class AppState: ObservableObject {
         let action = policy.action(for: bundleID)
         if action == .block {
             NSSound.beep()
-            flashStatus("Speaking blocked for this app")
+            flashStatus("Speaking blocked for this app", announce: true)
             SRLog.event("routing.blocked", [:])
             return
         }
@@ -359,7 +434,7 @@ final class AppState: ObservableObject {
         let action = policy.action(for: bundleID)
         if action == .block {
             NSSound.beep()
-            flashStatus("Speaking blocked for this app")
+            flashStatus("Speaking blocked for this app", announce: true)
             SRLog.event("routing.blocked", ["source": "clipboard"])
             return
         }
@@ -375,6 +450,8 @@ final class AppState: ObservableObject {
         preparationGeneration += 1
         preparationTask?.cancel()
         preparationTask = nil
+        seekRepeatTask?.cancel()
+        seekRepeatTask = nil
         pipeline.cancel()
         playback.stop()
         activeUsesCloud = false
@@ -390,12 +467,13 @@ final class AppState: ObservableObject {
             promptForAccessibility()
         case .concealed:
             NSSound.beep()
-            flashStatus("Concealed content skipped")
+            flashStatus("Concealed content skipped", announce: true)
         case .empty:
             // Leave any current playback running — a missed selection or
             // non-text clipboard shouldn't kill the read in progress.
             NSSound.beep()
-            flashStatus(fromClipboard ? "Clipboard has no readable text" : "No selection found")
+            flashStatus(fromClipboard ? "Clipboard has no readable text" : "No selection found",
+                        announce: true)
         case .text(let raw, let method, let sourceBundleID):
             let policy = currentRoutingPolicy()
             // Re-resolve against the element that actually supplied the text.
@@ -404,7 +482,7 @@ final class AppState: ObservableObject {
                 ?? fallbackRoutingAction
             if routingAction == .block {
                 NSSound.beep()
-                flashStatus("Speaking blocked for this app")
+                flashStatus("Speaking blocked for this app", announce: true)
                 SRLog.event("routing.blocked", ["source": method.rawValue])
                 return
             }
@@ -437,7 +515,8 @@ final class AppState: ObservableObject {
                 kokoroNeedsUpdate
                     ? "Offline voices need an update before local reading."
                     : "Offline voices aren't installed yet.",
-                action: .installOffline)
+                action: .installOffline,
+                announce: true)
             return nil
         case .localOnly:
             return (localRoute, nil, true)
@@ -452,7 +531,8 @@ final class AppState: ObservableObject {
                        captureMethod: SelectionCapture.Method,
                        routingAction: RoutingPolicy.Action) {
         guard raw.count <= Chunker.maxReadCharacters else {
-            reportError("Selection is too large (maximum \(Chunker.maxReadCharacters.formatted()) characters).")
+            reportError("Selection is too large (maximum \(Chunker.maxReadCharacters.formatted()) characters).",
+                        announce: true)
             return
         }
         preparationGeneration += 1
@@ -493,11 +573,12 @@ final class AppState: ObservableObject {
         routingAction: RoutingPolicy.Action
     ) {
         guard !chunks.isEmpty else {
-            flashStatus("Nothing to speak")
+            flashStatus("Nothing to speak", announce: true)
             return
         }
         guard normalized.count <= Chunker.maxReadCharacters else {
-            reportError("Selection is too large (maximum \(Chunker.maxReadCharacters.formatted()) characters).")
+            reportError("Selection is too large (maximum \(Chunker.maxReadCharacters.formatted()) characters).",
+                        announce: true)
             return
         }
         guard var routes = resolveRoutes(routingAction: routingAction) else { return }
@@ -548,6 +629,11 @@ final class AppState: ObservableObject {
         speakGeneration += 1
         let generation = speakGeneration
         skippedFragments = 0
+        // A held back/forward key belongs to the read it was pressed in, and
+        // a notice about the previous attempt is out of date now.
+        seekRepeatTask?.cancel()
+        seekRepeatTask = nil
+        if servicesEnabled { StatusHUD.shared.hide() }
 
         playback.startSession(totalSentences: chunks.count)
         activeUsesCloud = !routes.isLocal
@@ -563,7 +649,7 @@ final class AppState: ObservableObject {
             self.pipeline.cancel()
             self.activeUsesCloud = false
             self.activeBackend = nil
-            self.reportError(message)
+            self.reportError(message, announce: true)
             NSSound.beep()
         }
 
@@ -611,7 +697,8 @@ final class AppState: ObservableObject {
                     // may still have cloud requests in flight, so retain the
                     // cloud flag until this session finishes or is stopped.
                     self.activeBackend = .local
-                    self.flashStatus("Cloud unavailable — switched to local voice")
+                    self.flashStatus("Cloud unavailable — switched to local voice",
+                                     announce: true, isProblem: false)
                 },
                 failed: { [weak self] error in
                     guard let self, self.speakGeneration == generation else { return }
@@ -624,9 +711,11 @@ final class AppState: ObservableObject {
                     // symbol. No beep — the read is still going.
                     self.playback.feed(index: index, audio: SilentAudio.wav(), isGap: true)
                     self.skippedFragments += 1
-                    self.flashStatus(self.skippedFragments == 1
-                        ? "Skipped 1 fragment the voice couldn't read"
-                        : "Skipped \(self.skippedFragments) fragments the voice couldn't read")
+                    self.flashStatus(
+                        self.skippedFragments == 1
+                            ? "Skipped 1 fragment the voice couldn't read"
+                            : "Skipped \(self.skippedFragments) fragments the voice couldn't read",
+                        announce: true, isProblem: false)
                 }
             )
         )
@@ -870,6 +959,7 @@ final class AppState: ObservableObject {
         case .budgetExceeded:
             reportError("Daily cloud budget reached — the remaining text was not sent.")
         }
+        if let lastError { announce(lastError) }
     }
 
     // MARK: - Voices & Credits (F-10, C-1)
@@ -904,7 +994,7 @@ final class AppState: ObservableObject {
     // MARK: - Shortcuts
 
     func resetShortcutsToDefaults() {
-        KeyboardShortcuts.reset(.speakOrStop, .pauseResume)
+        KeyboardShortcuts.reset(.speakOrStop, .pauseResume, .rewind, .forward)
     }
 
     // MARK: - Accessibility onboarding
@@ -925,7 +1015,8 @@ final class AppState: ObservableObject {
 
     // MARK: - Helpers
 
-    private func flashStatus(_ message: String) {
+    private func flashStatus(_ message: String, announce: Bool = false, isProblem: Bool = true) {
+        if announce { self.announce(message, isProblem: isProblem) }
         statusMessage = message
         statusClearTask?.cancel()
         statusClearTask = Task { @MainActor [weak self] in

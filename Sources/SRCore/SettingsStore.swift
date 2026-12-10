@@ -23,6 +23,32 @@ public struct SettingsStore {
         static let cacheEnabled = "cacheEnabled"
         static let backendMode = "backendMode"
         static let localVoiceID = "localVoiceID"
+        static let engineKeepAlive = "engineKeepAlive"
+    }
+
+    /// How long the offline engine stays loaded after its last read.
+    /// Loading it again costs several seconds at the start of the next read.
+    public enum EngineKeepAlive: String, CaseIterable, Sendable {
+        case fiveMinutes, oneHour, whileOpen
+
+        /// Idle seconds handed to the daemon (`SR_IDLE_TIMEOUT`). "While
+        /// open" is simply a very long timeout, so every daemon version
+        /// understands it; the daemon still exits with the app.
+        public var idleTimeoutSeconds: Int {
+            switch self {
+            case .fiveMinutes: return 300
+            case .oneHour: return 3_600
+            case .whileOpen: return 365 * 24 * 3_600
+            }
+        }
+
+        public var label: String {
+            switch self {
+            case .fiveMinutes: return "5 minutes"
+            case .oneHour: return "1 hour"
+            case .whileOpen: return "While sr is open"
+            }
+        }
     }
 
     /// Backend modes (F-3): Auto = cloud with local fallback.
@@ -98,6 +124,15 @@ public struct SettingsStore {
     public var localVoiceID: String {
         get { defaults.string(forKey: Key.localVoiceID) ?? KokoroProvider.presetVoices[0].id }
         nonmutating set { defaults.set(newValue, forKey: Key.localVoiceID) }
+    }
+
+    /// One hour by default: most reads start within an hour of the last
+    /// one, and an unloaded engine makes the next read wait for a reload.
+    public var engineKeepAlive: EngineKeepAlive {
+        get {
+            EngineKeepAlive(rawValue: defaults.string(forKey: Key.engineKeepAlive) ?? "") ?? .oneHour
+        }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: Key.engineKeepAlive) }
     }
 
     public var voiceSettings: VoiceSettings {

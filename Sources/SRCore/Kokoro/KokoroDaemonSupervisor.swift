@@ -9,6 +9,8 @@ import Security
 /// (1 s → 30 s cap, reset after 60 s healthy).
 public actor KokoroDaemonSupervisor {
     public let paths: KokoroPaths
+    /// Read at every spawn, so a changed setting applies to the next start.
+    private let idleTimeoutSeconds: @Sendable () -> Int
 
     private var process: Process?
     private(set) public var token: String = ""
@@ -16,8 +18,14 @@ public actor KokoroDaemonSupervisor {
     private var lastSpawnAttempt: Date?
     private var healthySince: Date?
 
-    public init(paths: KokoroPaths = .standard) {
+    public init(
+        paths: KokoroPaths = .standard,
+        idleTimeoutSeconds: @escaping @Sendable () -> Int = {
+            SettingsStore().engineKeepAlive.idleTimeoutSeconds
+        }
+    ) {
         self.paths = paths
+        self.idleTimeoutSeconds = idleTimeoutSeconds
     }
 
     public var socketPath: String { paths.socketPath }
@@ -105,6 +113,8 @@ public actor KokoroDaemonSupervisor {
         p.executableURL = paths.venvPython
         p.arguments = [paths.daemonScript.path, "--managed"]
         var env = ["SR_DAEMON_TOKEN": token]
+        // How long the daemon keeps the model loaded with nothing to read.
+        env["SR_IDLE_TIMEOUT"] = String(max(idleTimeoutSeconds(), 60))
         if let warmupVoice, !warmupVoice.isEmpty {
             env["SR_WARMUP_VOICE"] = warmupVoice
         }

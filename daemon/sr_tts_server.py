@@ -90,7 +90,8 @@ TRIM_PAD_SECONDS = 0.06
 MLX_CACHE_FLUSH_EVERY = 8
 MLX_CACHE_CAP_BYTES = 256 * 1024 * 1024
 
-# Idle timeout in seconds (non-managed mode).
+# Idle timeout in seconds. In managed mode sr sets it from the "Keep engine
+# ready" setting; a very large value means "for as long as sr is open".
 IDLE_TIMEOUT = int(os.environ.get("SR_IDLE_TIMEOUT", "300"))
 
 # Per-launch auth token (required).

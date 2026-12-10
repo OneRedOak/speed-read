@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- The offline voice now stays loaded for an hour after a read instead of five
+  minutes (Settings → Offline Voices → Keep engine ready: 5 minutes, 1 hour,
+  or while sr is open). With the five-minute timeout about a third of local
+  reads had to wait roughly four seconds for the model to load again.
+
+- Global Back and Forward shortcuts. **⌥⇧,** goes back 5 seconds from any
+  app while something is being read, and keeps going while held; Forward is
+  unassigned by default and can be set in Settings. Until now seeking only
+  worked with the menu panel open.
+
+- When a hotkey press cannot start a read, a small notice near the pointer
+  says why ("No selection found", "Speaking blocked for this app", the
+  offline or cloud error) alongside the alert sound; skipped fragments and a
+  cloud-to-local switch are announced the same way. The notice never takes
+  keyboard focus and is not shown while sr's own window is frontmost.
+
+- Selection capture asks Accessibility once more after the ⌘C fallback finds
+  nothing, for presses that land before the app can answer (the log showed
+  empty captures followed by a successful one within two seconds).
+  `capture.empty` is logged once, only when every attempt failed.
+
+- Test runs no longer write events into the real usage log
+  (`~/Library/Logs/sr/sr.log`).
+
 - Fixed reads that beeped and stopped — or never started — because of one
   stray character. A triple-click often picks up an invisible object marker,
   bullet, pipe, or divider next to the paragraph; that scrap became its own

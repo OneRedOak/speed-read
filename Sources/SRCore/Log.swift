@@ -17,6 +17,17 @@ public enum SRLog {
             .appendingPathComponent("Logs/sr/sr.log")
     }
 
+    /// False inside a test run. The file is the app's real usage record —
+    /// its counts are what gets read when something goes wrong — so test
+    /// runs must not add events that never happened. (Unified logging still
+    /// receives them.) `SR_LOG_FILE=off` switches the file off anywhere.
+    public static let fileLoggingEnabled: Bool = {
+        let process = ProcessInfo.processInfo
+        if process.environment["SR_LOG_FILE"] == "off" { return false }
+        let name = process.processName
+        return !(name == "xctest" || name.hasPrefix("swiftpm-testing") || name.hasSuffix("PackageTests"))
+    }()
+
     /// Log an event. `fields` must be content-free by construction:
     /// callers pass counts and identifiers, never captured text.
     public static func event(_ name: StaticString, _ fields: [String: String] = [:]) {
@@ -38,6 +49,7 @@ public enum SRLog {
     }
 
     private static func appendToFile(_ line: String) {
+        guard fileLoggingEnabled else { return }
         queue.async {
             let url = logFileURL
             let fm = FileManager.default
